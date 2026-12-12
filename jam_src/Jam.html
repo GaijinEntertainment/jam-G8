@@ -149,11 +149,48 @@ jam [ -a ] [ -g ] [ -n ] [ -q ] [ -v ]
 
 	<P>
 
-	Upon start-up, <b>jam</b> imports environment variable settings
-	into <b>jam</b> variables.  Environment variables are split at
-	blanks with each word becoming an element in the variable's list
-	of values.  Environment variables whose names end in PATH are
-	split at $(SPLITPATH) characters (e.g., ":" for Unix).
+	At start-up, <b>jam</b> imports environment variables as Jam
+	variables. It splits values at blanks (commas on classic Mac OS).
+	For names ending in PATH, it uses the platform's PATH separator
+	(colon on Unix, semicolon on Windows and OS/2, comma on VMS and
+	classic Mac OS). For both environment and <code>-s</code> imports,
+	<b>jam</b> skips names of 1024 bytes or more and warns on stderr.
+
+	<P>
+
+	Set parse cache options in the environment or with <code>-s</code>
+	at start-up. Jamfile assignments come too late to configure caching.
+	<b>jam</b> preserves blanks and path separators in
+	<code>JamStateCacheDir</code> and <code>JamStateCachePath</code>.
+	Only the build account should be able to write to the cache
+	directory because cached actions can run commands.
+
+	<P>
+
+	<code>JamStateCacheDir</code> overrides the automatic cache directory
+	(<code>%LOCALAPPDATA%\jam</code> on Windows, otherwise
+	<code>$XDG_CACHE_HOME/jam</code> or <code>$HOME/.cache/jam</code>).
+	An empty value uses the default directory. An unusable nonempty
+	path disables automatic caching.
+	<code>JamStateCacheMaxMiB</code> sets the directory budget in MiB.
+	If unset or empty, it falls back to <code>JamStateCacheMaxMB</code>
+	in the same units. The default is 2048 MiB. Zero disables automatic caching.
+	An invalid budget triggers a warning and uses the default.
+	<b>jam</b> skips automatic saves larger than the budget. Automatic
+	cleanup removes generated slots and temporary files older than
+	14 days, then evicts the oldest slots over budget.
+
+	<P>
+
+	<code>JamStateCachePath</code> overrides both directory and budget.
+	Use a filename for an explicit cache with no minimum parse time.
+	Use <code>*</code> for a cache beside the jamfile. Like automatic
+	caching, this requires a parse of at least 0.3 seconds to save.
+	Explicit files and <code>*</code> skip directory cleanup.
+	With multiple <code>-f</code> arguments,
+	<code>*</code> disables caching. An empty value or <code>none</code>
+	disables caching for any number of jamfiles. <b>jam</b> rejects
+	overlong explicit paths with a warning.
 
 	<P>
 

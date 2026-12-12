@@ -88,14 +88,55 @@ file on every run — jam has no equivalent of ninja's `.ninja_deps`.
    `JAM_BUILTINS`; a jamfile definition still overrides the builtin.
    See tests/strrules and tests/deprule.
 
-8. **statecache.c/h** — persistent parse-state cache: with
-   `JamStateCachePath` set, the whole post-parse state (variables,
-   rules, actions, targets, edges, settings) is serialized and
-   restored instead of re-reading the jamfiles, guarded by a manifest
+8. **statecache.c/h** — persistent parse-state cache. By default
+   `jam` saves the whole post-parse state (variables,
+   rules, actions, targets, edges, settings) for parses that take at
+   least 0.3 seconds. `jam` restores it after checking a manifest
    (jam build id, command line, cwd, every jamfile mtime+size, every
    NOCARE'd missing include, GLOB directory listings, and the env
-   value of every variable the parse read — including reads of unset
-   names).  Any anomaly falls back to a full parse.
+   value of every variable the parse read or wrote, including reads
+   of unset names). Internal reads also track the environment values
+   of `JAM_CWD` and `HDRRULE`. Any anomaly falls back to a full parse.
+
+   `jam` keeps one `.jamstate` file per build ID, working directory and
+   command line in `%LOCALAPPDATA%\jam`, `$XDG_CACHE_HOME/jam` or
+   `~/.cache/jam`. To put the cache on another disk, set these variables
+   in the CI account's environment or pass them with `-s` before parsing.
+
+   ```bat
+   set "JamStateCacheDir=D:\jam-cache"
+   set "JamStateCacheMaxMiB=2048"
+   ```
+
+   Use a dedicated directory writable only by the build account. Cached
+   actions can run shell commands. `jam` creates the last directory if its
+   parent exists. Changing the directory leaves the old files in place.
+
+   `JamStateCacheMaxMiB` sets the automatic budget per directory
+   (default 2048 MiB). If unset or empty, it falls back to
+   `JamStateCacheMaxMB` in the same units.
+   Zero disables automatic slots. `jam` skips saves larger than the
+   budget. Switching between positive budgets in the environment
+   preserves cache hits unless the jamfile reads or writes the setting.
+   Cleanup runs on the next save.
+
+   `jam` removes slots and temporary files older than 14 days, then
+   evicts the oldest slots until the remaining slots fit. Cleanup
+   preserves the new slot. Failed deletions can leave the directory
+   over budget until a later save. Temporary files do not count toward
+   the budget.
+
+   Automatic slots use `.jamstate.lock` for temporary writes, replacement
+   and cleanup. After 50 retries at 10 ms intervals, `jam` skips the save and continues
+   the build. Hits skip the scan and refresh the timestamp at most
+   once a day if the lock is free.
+
+   `JamStateCachePath` takes precedence. An explicit filename allows
+   saves at any parse duration. With `*`, parses of at least 0.3 seconds
+   save `.#<jamfile>~parsed` next to the jamfile. Multiple `-f` arguments
+   disable `*` caching. Both modes skip the budget and directory cleanup.
+   Use `JamStateCachePath=none` to disable the parse cache.
+   See [the state cache tests](tests/statecache/README.md).
 
 9. **graph pooling + interned binding** — with parsing cached,
    building the graph itself dominated: ~2M edges per run, each a
