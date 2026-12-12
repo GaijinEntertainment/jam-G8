@@ -10,7 +10,8 @@
  *
  *   - the jam binary version and format version,
  *   - the full command line,
- *   - the environment block (hashed),
+ *   - environment values for variables read or written during parsing
+ *     and for internal reads of JAM_CWD and HDRRULE,
  *   - every jamfile read (mtime+size) and every include attempt that
  *     was skipped because the NOCARE'd file was missing (still absent),
  *   - the name listing of every directory read by GLOB.
@@ -32,20 +33,24 @@
  * zero timestamp on warm runs; duplicated names inside the process
  * environment block may alias between getenv and the startup import.
  *
- * Where the cache lives - the variable JamStateCachePath (via -s or
- * the environment; it must be known before parsing, so a jamfile
- * cannot set it):
+ * Before parsing, statecache_try_load selects the path and save threshold.
+ * Only explicit filenames bypass the 0.3 second minimum parse time.
+ * Set all cache options with -s or in the environment before parsing.
+ * Set JAM_SC_DEBUG=1 in the environment for cache diagnostics.
+ * JamStateCachePath selects the mode:
  *
- *   unset          default slot: a per-(build id, cwd, command line)
+ *   unset          automatic slot: a per-(build id, cwd, command line)
  *                  file under %LOCALAPPDATA%\jam, $XDG_CACHE_HOME/jam
- *                  or ~/.cache/jam.  Slots untouched for 14 days are
- *                  pruned after a save.  If no cache directory can be
- *                  derived, the feature quietly stays off.
- *   a path         that file, exactly; the directory is the user's
- *                  and is never pruned.  Refusal diagnostics print
- *                  only for an explicit path (or JAM_SC_DEBUG=1) -
- *                  whoever names a path gets told why it is not used.
- *   *              autonamed .#<JAMFILE>~parsed file next to JAMFILE used.
+ *                  or ~/.cache/jam. JamStateCacheDir overrides this
+ *                  directory. JamStateCacheMaxMiB sets the budget in MiB.
+ *                  If unset or empty, use JamStateCacheMaxMB in MiB.
+ *                  Missing or invalid budgets default to 2048 MiB.
+ *                  Zero disables automatic slots.
+ *                  Cleanup expires generated slot and temporary names
+ *                  after 14 days, then evicts oldest slots over budget.
+ *   a path         that file only, with no pruning or size limit.
+ *                  Jam reports invalid settings and explicit save failures.
+ *   *              .#<JAMFILE>~parsed next to the jamfile, off with multiple -f arguments.
  *   empty / none   fully disabled, zero change.  `none` exists
  *                  because Windows shells cannot express an empty
  *                  environment variable (`set X=` deletes it).
@@ -81,10 +86,10 @@ void statecache_note_echo( const char *text );
  * anything defined later is a jamfile rule */
 void statecache_builtin_barrier( void );
 
-/* try to restore state; returns 1 on cache hit (skip parsing) */
-int statecache_try_load( const char *jamfile_name );
+/* Hit=1. NULL (multiple -f) disables only '*'. */
+int statecache_try_load( const char *single_jamfile );
 
-/* serialize state after a successful parse (no-op on miss/disabled) */
+/* Requires statecache_try_load and a successful parse. */
 void statecache_save( void );
 
 #endif

@@ -12,6 +12,7 @@
  *	var_defines() - load a bunch of variable=value settings
  *	var_string() - expand a string with variables in it
  *	var_get() - get value of a user defined symbol
+ *	var_peek() - lookup without tracking reads or misses
  *	var_set() - set a variable in jam's user defined symbol table
  *	var_swap() - swap a variable's value with the given one
  *	var_done() - free variable tables
@@ -63,8 +64,8 @@ static void var_dump( const char *symbol, LIST *value, const char *what );
 /*
  * var_defines() - load a bunch of variable=value settings
  *
- * If variable name ends in PATH, split value at :'s.  
- * Otherwise, split at blanks.
+ * Split PATH lists at path separators and other values at blanks.
+ * Parse-state paths stay intact.
  */
 
 void
@@ -98,9 +99,16 @@ var_defines( const char **e )
 # endif
 		char buf[ MAXSYM ];
 
-		/* Split *PATH at :'s, not spaces */
-
-		if( val - 4 >= *e )
+		size_t name_len = val - *e;
+		if( name_len >= sizeof( buf ) )
+		{
+		    fprintf( stderr, "warning: ignoring variable with %zu-byte name (limit %d)\n", name_len, MAXSYM - 1 );
+		    continue;
+		}
+		if( ( name_len == sizeof( "JamStateCacheDir" ) - 1 && !memcmp( *e, "JamStateCacheDir", name_len ) ) ||
+		    ( name_len == sizeof( "JamStateCachePath" ) - 1 && !memcmp( *e, "JamStateCachePath", name_len ) ) )
+		    split = 0;
+		else if( name_len >= 4 )
 		{
 		    if( !strncmp( val - 4, "PATH", 4 ) ||
 		        !strncmp( val - 4, "Path", 4 ) ||
@@ -110,19 +118,28 @@ var_defines( const char **e )
 
 		/* Do the split */
 
-		for( pp = val + 1; p = strchr( pp, split ); pp = p + 1 )
+		for( pp = val + 1; split && ( p = strchr( pp, split ) ); pp = p + 1 )
 		{
-		    strncpy( buf, pp, p - pp );
-		    buf[ p - pp ] = '\0';
-		    l = list_new( l, buf, 0 );
+		    size_t len = p - pp;
+		    char *part = len < sizeof( buf ) ? buf : (char *)malloc( len + 1 );
+		    if( !part )
+		    {
+			fprintf( stderr, "jam: out of memory importing variables\n" );
+			exit( EXITBAD );
+		    }
+		    memcpy( part, pp, len );
+		    part[ len ] = '\0';
+		    l = list_new( l, part, 0 );
+		    if( part != buf )
+			free( part );
 		}
 
 		l = list_new( l, pp, 0 );
 
 		/* Get name */
 
-		strncpy( buf, *e, val - *e );
-		buf[ val - *e ] = '\0';
+		memcpy( buf, *e, name_len );
+		buf[ name_len ] = '\0';
 
 		var_set( buf, l, VAR_SET );
 	    }
@@ -212,6 +229,21 @@ var_string(
 	return out - out0;
 }
 
+static VARIABLE *
+var_find( const char *symbol )
+{
+	VARIABLE var, *v = &var;
+	v->symbol = symbol;
+	return varhash && hashcheck( varhash, (HASHDATA **)&v ) ? v : 0;
+}
+
+LIST *
+var_peek( const char *symbol )
+{
+	VARIABLE *v = var_find( symbol );
+	return v ? v->value : L0;
+}
+
 /*
  * var_get() - get value of a user defined symbol
  *
@@ -221,11 +253,8 @@ var_string(
 LIST *
 var_get( const char *symbol )
 {
-	VARIABLE var, *v = &var;
-
-	v->symbol = symbol;
-
-	if( varhash && hashcheck( varhash, (HASHDATA **)&v ) )
+	VARIABLE *v = var_find( symbol );
+	if( v )
 	{
 	    v->read = 1;
 	    if( DEBUG_VARGET )
@@ -358,23 +387,15 @@ var_dump(
 int
 var_was_read( const char *symbol )
 {
-	VARIABLE var, *v = &var;
-
-	v->symbol = symbol;
-	if( varhash && hashcheck( varhash, (HASHDATA **)&v ) )
-	    return v->read;
-	return 0;
+	VARIABLE *v = var_find( symbol );
+	return v && v->read;
 }
 
 int
 var_was_written( const char *symbol )
 {
-	VARIABLE var, *v = &var;
-
-	v->symbol = symbol;
-	if( varhash && hashcheck( varhash, (HASHDATA **)&v ) )
-	    return v->written;
-	return 0;
+	VARIABLE *v = var_find( symbol );
+	return v && v->written;
 }
 
 static void

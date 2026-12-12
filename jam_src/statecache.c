@@ -5,7 +5,7 @@
  *
  * File layout "JSC1" (binary, little-endian, host-local cache):
  *
- *   char[4] "JSC1", u32 format version, u32 payload checksum, u32 payload checksum
+ *   char[4] "JSC1", u32 format version, u32 payload checksum
  *
  *   manifest (raw strings; validated before anything is restored):
  *     str  jam build id
@@ -62,15 +62,18 @@
 # include <sys/types.h>
 # include <sys/stat.h>
 # include <errno.h>
+# include <limits.h>
 
 # ifdef OS_NT
 # include <windows.h>
 # include <direct.h>
+# include <io.h>
 # include <process.h>
 # define sc_getpid _getpid
 # define sc_environ _environ
 # else
 # include <sys/time.h>
+# include <fcntl.h>
 # include <unistd.h>
 # include <dirent.h>
 # define sc_getpid getpid
@@ -78,11 +81,10 @@ extern char **environ;
 # define sc_environ environ
 # endif
 
-# define SC_FORMAT	2u
+# define SC_FORMAT	3u
 # define SC_MAXSTR	( 1u << 22 )
 # define SC_MAXCOUNT	( 1u << 26 )
-# define SAFE_SNPRINTF(BUF, BUF_SZ, FMT, ...) do { _snprintf(BUF, BUF_SZ, FMT, __VA_ARGS__); BUF[BUF_SZ-1] = '\0'; } while(0)
-# define SAFE_SPRINTF(BUF, FMT, ...) SAFE_SNPRINTF(BUF, sizeof(BUF), FMT, __VA_ARGS__)
+# define SAFE_SPRINTF(BUF, FMT, ...) do { _snprintf(BUF, sizeof(BUF), FMT, __VA_ARGS__); BUF[sizeof(BUF)-1] = '\0'; } while(0)
 
 /* ------------------------------------------------------------------ */
 /* recorded inputs                                                     */
@@ -138,6 +140,8 @@ static int  sc_explicit = 0;	/* the user named JamStateCachePath */
 static int  sc_sealed = 0;	/* parse over; stop recording reads */
 static long long sc_run_start;	/* racy-entry horizon (msig units) */
 static char sc_path[ 1024 ];
+static char sc_dir[ 1024 ];
+static unsigned long long sc_limit = ULLONG_MAX;
 
 static struct hash *sc_builtinrules;
 typedef struct sc_name { const char *name; PARSE *proc; } SC_NAME;
@@ -403,44 +407,39 @@ sc_env_current_value( const char *name )
 	return getenv( name );
 }
 
-/*
- * sc_default_path() - where the cache lives when nobody named a file
- *
- * jam decides whether to use the cache BEFORE it reads a jamfile, so a
- * jamfile cannot name it; all that exists at this point is the command
- * line, the cwd and the environment.  So derive a slot in a per-user
- * cache directory - never inside the source tree, which may be
- * read-only or shared and is no place for a 10 MB build artifact.
- *
- * The name hashes (jam version, cwd, command line) purely so different
- * projects and configurations do not fight over one slot.  It is NOT a
- * validity key: the manifest inside the file re-checks all three
- * explicitly, so a hash collision costs one cache miss and can never
- * produce a wrong build.
- */
-
 static int
 sc_mkdir( const char *path )
 {
 # ifdef OS_NT
-	return _mkdir( path ) == 0 || errno == EEXIST;
+	if( _mkdir( path ) == 0 )
+	    return 1;
+	if( errno != EEXIST )
+	    return 0;
+	DWORD attrs = GetFileAttributesA( path );
+	return attrs != INVALID_FILE_ATTRIBUTES && ( attrs & FILE_ATTRIBUTE_DIRECTORY );
 # else
-	/* 0700: the cache is executed-as-trusted on the next run (its
-	 * action text goes straight to the shell), so nobody else gets
-	 * to write it - and nothing in it is worth sharing anyway */
-	return mkdir( path, 0700 ) == 0 || errno == EEXIST;
+	struct stat st;
+	return mkdir( path, 0700 ) == 0 || /* Jam trusts cached actions on load. */
+	    ( errno == EEXIST && !stat( path, &st ) && S_ISDIR( st.st_mode ) );
 # endif
 }
 
 static int
-sc_default_path( char *out, int size )
+sc_cache_dir( void )
 {
+	LIST *var = var_peek( "JamStateCacheDir" );
 	const char *base;
-	const char *xdg = 0;
-	char dir[ 1024 ];
-	unsigned h = 5381u;
-	const char *p;
-	LIST *var_cwd;
+
+	if( var && var->string[0] )
+	{
+	    if( strlen( var->string ) >= sizeof( sc_dir ) - 24 || !sc_mkdir( var->string ) )
+	    {
+		fprintf( stderr, "jam: statecache: cannot use JamStateCacheDir '%s'\n", var->string );
+		return 0;
+	    }
+	    strcpy( sc_dir, var->string );
+	    return 1;
+	}
 
 # ifdef OS_NT
 	/* LOCALAPPDATA only - no TEMP fallback: %TEMP% can resolve to a
@@ -448,51 +447,98 @@ sc_default_path( char *out, int size )
 	 * no place for a file whose action text runs as-trusted later */
 	base = getenv( "LOCALAPPDATA" );
 # else
-	xdg = getenv( "XDG_CACHE_HOME" );
+	const char *xdg = getenv( "XDG_CACHE_HOME" );
 	base = ( xdg && xdg[0] ) ? xdg : getenv( "HOME" );
 # endif
 
-	if( !base || !base[0] || strlen( base ) > sizeof( dir ) - 64 )
+	if( !base || !base[0] || strlen( base ) > sizeof( sc_dir ) - 64 )
 	    return 0;
 
 # ifndef OS_NT
 	if( !( xdg && xdg[0] ) )
 	{
-	    SAFE_SPRINTF( dir, "%s/.cache", base );
-	    if( !sc_mkdir( dir ) )
+	    SAFE_SPRINTF( sc_dir, "%s/.cache", base );
+	    if( !sc_mkdir( sc_dir ) )
 		return 0;
-	    SAFE_SPRINTF( dir, "%s/.cache/jam", base );
+	    SAFE_SPRINTF( sc_dir, "%s/.cache/jam", base );
 	}
 	else
 # endif
-	SAFE_SPRINTF( dir, "%s/jam", base );
+	SAFE_SPRINTF( sc_dir, "%s/jam", base );
 
-	if( !sc_mkdir( dir ) )
+	return sc_mkdir( sc_dir );
+}
+
+# define SC_DEFAULT_MIB 2048
+# define SC_HASH_DIGITS 8
+# define SC_PID_DIGITS 10
+# define SC_SLOT_SUFFIX ".jamstate"
+# define SC_TEMP_SUFFIX ".tmp"
+# define SC_SLOT_NAME_SIZE ( SC_HASH_DIGITS + sizeof( SC_SLOT_SUFFIX ) )
+
+typedef enum { SC_OTHER, SC_SLOT_FILE, SC_TEMP_FILE } SC_FILE_KIND;
+
+static SC_FILE_KIND
+sc_file_kind( const char *name )
+{
+	const char *suffix;
+	size_t digits;
+	if( strspn( name, "0123456789abcdef" ) != SC_HASH_DIGITS ||
+	    strncmp( name + SC_HASH_DIGITS, SC_SLOT_SUFFIX, sizeof( SC_SLOT_SUFFIX ) - 1 ) )
+	    return SC_OTHER;
+	suffix = name + SC_SLOT_NAME_SIZE - 1;
+	if( !*suffix )
+	    return SC_SLOT_FILE;
+	if( *suffix++ != '.' )
+	    return SC_OTHER;
+	digits = strspn( suffix, "0123456789" );
+	return digits && digits <= SC_PID_DIGITS && !strcmp( suffix + digits, SC_TEMP_SUFFIX ) ? SC_TEMP_FILE : SC_OTHER;
+}
+
+static int
+sc_init_automatic_slot( const char *cwd )
+{
+	unsigned h = 5381u;
+	const char *p;
+	const char *option = "JamStateCacheMaxMiB";
+	LIST *var = var_peek( option );
+	long mib = SC_DEFAULT_MIB;
+
+	if( !var || ( !var->string[0] && !var->next ) )
+	{
+	    option = "JamStateCacheMaxMB";
+	    var = var_peek( option );
+	}
+	if( var )
+	{
+	    char *end;
+	    errno = 0;
+	    mib = strtol( var->string, &end, 10 );
+	    if( errno || end == var->string || *end || var->next || mib < 0 || mib > INT_MAX )
+	    {
+		fprintf( stderr, "jam: statecache: invalid %s, using %d MiB\n", option, SC_DEFAULT_MIB );
+		mib = SC_DEFAULT_MIB;
+	    }
+	}
+	sc_limit = mib * 1048576ULL;
+
+	if( !sc_limit || !sc_cache_dir() )
 	    return 0;
 
-	var_cwd = var_get("JAM_CWD");
-	if ( !var_cwd || !var_cwd->string || !var_cwd->string[0] )
-	    return 0;
-
+	/* The manifest detects slot hash collisions. */
 	for( p = sc_jamver; *p; p++ ) h = ( h * 33u ) ^ (unsigned char)*p;
-	for( p = var_cwd->string; *p; p++ ) h = ( h * 33u ) ^ (unsigned char)*p;
+	for( p = cwd; *p; p++ ) h = ( h * 33u ) ^ (unsigned char)*p;
 	for( p = sc_argv; *p; p++ )   h = ( h * 33u ) ^ (unsigned char)*p;
 
-	if( (int)strlen( dir ) + 24 >= size )
-	    return 0;
-
-	SAFE_SNPRINTF( out, size, "%s/%08x.jamstate", dir, h );
+	SAFE_SPRINTF( sc_path, "%s/%0*x" SC_SLOT_SUFFIX, sc_dir, SC_HASH_DIGITS, h );
 	return 1;
 }
 
 static int
-sc_init( const char *jamfile )
+sc_init( const char *single_jamfile )
 {
 	LIST *var;
 	LIST *var_cwd;
-
-	if( sc_state )
-	    return sc_state > 0;
 
 	sc_state = -1;
 
@@ -500,35 +546,40 @@ sc_init( const char *jamfile )
 	if ( !var_cwd || !var_cwd->string || !var_cwd->string[0] )
 		return 0; /* an unfingerprintable cwd would make the manifest's cwd check vacuous: disable instead */
 
-	var = var_get( "JamStateCachePath" );
-	if( var && var->string && ( !var->string[0] || !strcmp( var->string, "none" ) ) )
+	var = var_peek( "JamStateCachePath" );
+	if( var && ( !var->string[0] || !strcmp( var->string, "none" ) ) )
 	    return 0;
-	if( var && var->string && strlen( var->string ) >= sizeof( sc_path ) )
+	if( var && strlen( var->string ) >= sizeof( sc_path ) )
+	{
+	    fprintf( stderr, "jam: statecache: JamStateCachePath is too long\n" );
 	    return 0;
+	}
 	if( sc_argv_over )
 	    return 0;	/* truncated command lines could alias */
 
-	if( var && var->string && strcmp( var->string, "*" ) != 0)
+	if( var && strcmp( var->string, "*" ) )
 	{
 	    strcpy( sc_path, var->string );
 	    sc_explicit = 1;
 	}
-	else if ( jamfile && var && var->string &&strcmp( var->string, "*" ) == 0 )
+	else if( var )
 	{
-		if( strlen( var_cwd->string ) + 1 + 2 + strlen( jamfile ) + 7 + 1 > sizeof( sc_path ))
-			return 0; // too long path
-		SAFE_SPRINTF( sc_path, "%s/%s~parsed", var_cwd->string, jamfile );
-		char *p = sc_path;
-		for( ; *p; p ++ )
-		  if (*p == '\\')
-  		  *p = '/';
-  	p = strrchr(sc_path, '/');
-  	p = p ? p + 1 : sc_path;
-  	memmove(p + 2, p, strlen( p ) + 1);
-  	p[0] = '.';
-  	p[1] = '#';
+	    const char *name, *p;
+	    if( !single_jamfile || strlen( single_jamfile ) + sizeof( ".#~parsed" ) > sizeof( sc_path ) )
+		return 0;
+	    name = single_jamfile;
+	    for( p = single_jamfile; *p; ++p )
+	    {
+# if PATH_DELIM == '\\'
+		if( *p == '\\' || ( p == single_jamfile + 1 && *p == ':' ) )
+		    name = p + 1;
+# endif
+		if( *p == '/' )
+		    name = p + 1;
+	    }
+	    SAFE_SPRINTF( sc_path, "%.*s.#%s~parsed", (int)( name - single_jamfile ), single_jamfile, name );
 	}
-	else if( !sc_default_path( sc_path, sizeof( sc_path ) ) )
+	else if( !sc_init_automatic_slot( var_cwd->string ) )
 		return 0;
 
 	sc_run_start = sc_now_msig();
@@ -876,6 +927,20 @@ sc_checksum( const unsigned char *p, size_t n )
 	return h;
 }
 
+# ifndef OS_NT
+static long long
+sc_stat_msig( const struct stat *st )
+{
+	long long msig = (long long)st->st_mtime * 10000000ll;
+#  if defined(OS_LINUX)
+	msig += st->st_mtim.tv_nsec / 100;
+#  elif defined(OS_MACOSX)
+	msig += st->st_mtimespec.tv_nsec / 100;
+#  endif
+	return msig;
+}
+# endif
+
 /*
  * sc_filesig() - full-resolution file signature (mirrors depcache's
  * dc_filesig): whole-second stat mtimes cannot tell two rewrites
@@ -903,15 +968,48 @@ sc_filesig( const char *path, SC_SIG *sig )
 	if( stat( path, &st ) < 0 )
 	    return 0;
 
-	sig->msig = (long long)st.st_mtime * 10000000ll;
-#  if defined(OS_LINUX)
-	sig->msig += st.st_mtim.tv_nsec / 100;
-#  elif defined(OS_MAC)
-	sig->msig += st.st_mtimespec.tv_nsec / 100;
-#  endif
+	sig->msig = sc_stat_msig( &st );
 	sig->size = (long long)st.st_size;
 # endif
 	return 1;
+}
+
+static FILE *
+sc_lock_dir( int retries )
+{
+	char path[ 1100 ];
+	FILE *file;
+	int attempt = 0;
+	SAFE_SPRINTF( path, "%s/.jamstate.lock", sc_dir );
+	file = fopen( path, "a+b" );
+	if( !file )
+	    return 0;
+	for( ; ; ++attempt )
+	{
+# ifdef OS_NT
+	    OVERLAPPED offset = { 0 };
+	    if( LockFileEx( (HANDLE)_get_osfhandle( _fileno( file ) ),
+		    LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &offset ) )
+		return file;
+	    if( GetLastError() != ERROR_LOCK_VIOLATION || attempt == retries )
+		break;
+	    Sleep( 10 );
+# else
+	    struct flock lock = { 0 };
+	    lock.l_type = F_WRLCK;
+	    lock.l_whence = SEEK_SET;
+	    lock.l_len = 1;
+	    if( !fcntl( fileno( file ), F_SETLK, &lock ) )
+		return file;
+	    if( ( errno != EACCES && errno != EAGAIN ) || attempt == retries )
+		break;
+	    usleep( 10000 );
+# endif
+	}
+	fclose( file );
+	if( attempt && sc_debug() )
+	    fprintf( stderr, "jam: statecache: lock failed after %d retries\n", attempt );
+	return 0;
 }
 
 static int
@@ -993,194 +1091,251 @@ sc_write_manifest( SC_BUF *b )
 	buf_str( b, sc_echo ? sc_echo : "" );
 }
 
-/*
- * sc_prune() - age out abandoned slots from the default cache dir
- *
- * Every (project, configuration) pair gets its own slot file and
- * nothing ever comes back for slots of trees or configurations that
- * stopped being built.  After a save into the DEFAULT directory
- * (never an explicit path - that location belongs to the user), unlink
- * every file in it untouched for 14 days.  That directory is jam's
- * own and holds nothing but regenerable caches, so age is the only
- * question worth asking - which also disposes of the
- * "<slot>.jamstate.<pid>.tmp" files left behind by runs killed between
- * the write and the atomic replace.  A temp file being written right
- * now is minutes old, so a live save is never disturbed.
- *
- * Runs only on the save path, so warm no-op builds never pay the
- * directory scan; sc_touch() keeps a slot that is only ever READ from
- * ageing out.
- *
- * Bursts of distinct configurations can still accumulate inside the
- * window; the bound here is age, not total size.
- */
-
 # define SC_PRUNE_DAYS 14
-
-/*
- * sc_touch() - mark a slot as still in use, after a cache hit
- *
- * Only the timestamp changes, so a concurrent reader is unaffected, and
- * nothing in the manifest describes this file's own mtime.
- */
 
 # define SC_TOUCH_AGE_SEC ( 24 * 3600 )
 
+static int
+sc_touch_due( void )
+{
+	SC_SIG sig;
+	return sc_filesig( sc_path, &sig ) && sc_msig_diff_sec( sig.msig, sc_now_msig() ) >= SC_TOUCH_AGE_SEC;
+}
+
+/* Slot mtime is outside the manifest. */
 static void
 sc_touch( void )
 {
-	SC_SIG sig;
-
-	/* an explicit path is the user's file and is never pruned */
-
-	if( sc_explicit )
+	FILE *lock;
+	int touched = 0;
+	if( !sc_dir[0] || !sc_touch_due() || !( lock = sc_lock_dir( 0 ) ) )
 	    return;
 
-	if( !sc_filesig( sc_path, &sig ) || sc_msig_diff_sec( sig.msig, sc_now_msig() ) < SC_TOUCH_AGE_SEC )
-	    return;
-
-# ifdef OS_NT
+	if( sc_touch_due() )
 	{
+# ifdef OS_NT
 	    FILETIME now;
 	    HANDLE h = CreateFileA( sc_path, FILE_WRITE_ATTRIBUTES,
 		  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0 );
 
-	    if( h == INVALID_HANDLE_VALUE )
-			return;
-
-	    GetSystemTimeAsFileTime( &now );
-	    SetFileTime( h, 0, 0, &now );	/* last-write only */
-	    CloseHandle( h );
-	}
+	    if( h != INVALID_HANDLE_VALUE )
+	    {
+		GetSystemTimeAsFileTime( &now );
+		touched = SetFileTime( h, 0, 0, &now );
+		CloseHandle( h );
+	    }
 # else
-	utimes( sc_path, 0 );			/* 0 == now */
+	    touched = !utimes( sc_path, 0 );
 # endif
+	}
+	fclose( lock );
 
-	if( sc_debug() )
+	if( touched && sc_debug() )
 	    fprintf( stderr, "jam: statecache: touched '%s'\n", sc_path );
 }
 
+typedef struct {
+	char name[ SC_SLOT_NAME_SIZE + SC_PID_DIGITS + sizeof( SC_TEMP_SUFFIX ) ];
+	long long msig;
+	long long size;
+} SC_PRUNE_ENTRY;
+
+typedef struct {
+	SC_PRUNE_ENTRY *entries;
+	const char *saved_name;
+	size_t count, capacity;
+	unsigned long long total;
+	long long cutoff;
+	int removed;
+} SC_PRUNE;
+
 static int
-sc_prune( void )
+sc_entry_order( const void *left, const void *right )
 {
-	char dir[ 1024 ];
-	char victim[ 1200 ];
-	int dl;
-	const char *slash;
-	const char *bslash;
-	int pruned_count = 0;
+	const SC_PRUNE_ENTRY *a = (const SC_PRUNE_ENTRY *)left;
+	const SC_PRUNE_ENTRY *b = (const SC_PRUNE_ENTRY *)right;
+	if( a->msig != b->msig )
+	    return a->msig < b->msig ? -1 : 1;
+	return strcmp( a->name, b->name );
+}
 
-	if( sc_explicit )
-	    return pruned_count;
+static int
+sc_remove_entry( SC_PRUNE *prune, const SC_PRUNE_ENTRY *entry )
+{
+	char path[ 1100 ];
+	SC_SIG sig;
+	SAFE_SPRINTF( path, "%s/%s", sc_dir, entry->name );
+	if( !sc_filesig( path, &sig ) )
+	{
+# ifdef OS_NT
+	    DWORD error = GetLastError();
+	    return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
+# else
+	    return errno == ENOENT;
+# endif
+	}
+	if( sig.msig != entry->msig || sig.size != entry->size )
+	    return 0;
+	if( remove( path ) )
+	{
+	    int error = errno;
+	    if( sc_debug() )
+		fprintf( stderr, "jam: statecache: cannot remove '%s': %s\n", path, strerror( error ) );
+	    return 0;
+	}
+	prune->removed++;
+	return 1;
+}
 
-	slash = strrchr( sc_path, '/' );
-	bslash = strrchr( sc_path, '\\' );
-	if( bslash > slash )
-	    slash = bslash;
-	if( !slash || slash - sc_path >= (int)sizeof( dir ) - 8 )
-	    return pruned_count;
+static void
+sc_collect_entry( SC_PRUNE *prune, SC_FILE_KIND kind, const char *name, long long msig, long long size )
+{
+	SC_PRUNE_ENTRY *entry;
+	if( kind == SC_TEMP_FILE && msig >= prune->cutoff )
+	    return;
 
-	dl = (int)( slash - sc_path );
-	memcpy( dir, sc_path, dl );
-	dir[ dl ] = 0;
+	if( kind == SC_SLOT_FILE )
+	    prune->total += size;
+	if( prune->saved_name && !strcmp( prune->saved_name, name ) )
+	    return;
+
+	if( prune->count == prune->capacity )
+	{
+	    size_t capacity = prune->capacity ? prune->capacity * 2 : 128;
+	    SC_PRUNE_ENTRY *entries = (SC_PRUNE_ENTRY *)realloc( prune->entries, capacity * sizeof( *entries ) );
+	    if( !entries )
+		return;
+	    prune->entries = entries;
+	    prune->capacity = capacity;
+	}
+	entry = &prune->entries[ prune->count++ ];
+	strcpy( entry->name, name );
+	entry->msig = msig;
+	entry->size = size;
+}
+
+static int
+sc_prune( const char *saved_name )
+{
+	SC_PRUNE prune = { 0 };
+	size_t i, live = 0;
+	prune.saved_name = saved_name;
+	prune.cutoff = sc_now_msig() - SC_PRUNE_DAYS * 86400LL * 10000000LL;
 
 # ifdef OS_NT
 	{
 	    WIN32_FIND_DATAA fd;
-	    HANDLE h;
 	    char pat[ 1100 ];
-	    unsigned long long now, cut;
-	    FILETIME ft;
-
-	    GetSystemTimeAsFileTime( &ft );
-	    now = ( (unsigned long long)ft.dwHighDateTime << 32 ) | ft.dwLowDateTime;
-	    cut = (unsigned long long)SC_PRUNE_DAYS * 24 * 3600 * 10000000ull;
-
-	    SAFE_SPRINTF( pat, "%s\\*", dir );
-
+	    HANDLE h;
+	    SAFE_SPRINTF( pat, "%s\\*", sc_dir );
 	    h = FindFirstFileA( pat, &fd );
 	    if( h == INVALID_HANDLE_VALUE )
-			return pruned_count;
+		return 0;
 
 	    do
 	    {
-		unsigned long long wt = ( (unsigned long long)fd.ftLastWriteTime.dwHighDateTime << 32 )
-			| fd.ftLastWriteTime.dwLowDateTime;
-
-		if( fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY )
-		    continue;			/* also skips . and .. */
-
-		if( wt && now > wt && now - wt > cut )
-		{
-		    SAFE_SPRINTF( victim, "%s\\%s", dir, fd.cFileName );
-		    DeleteFileA( victim );
-		    pruned_count++;
-		}
+		SC_FILE_KIND kind = sc_file_kind( fd.cFileName );
+		if( kind == SC_OTHER || ( fd.dwFileAttributes & ( FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT ) ) )
+		    continue;
+		sc_collect_entry( &prune, kind, fd.cFileName,
+		    ( (unsigned long long)fd.ftLastWriteTime.dwHighDateTime << 32 ) | fd.ftLastWriteTime.dwLowDateTime,
+		    ( (unsigned long long)fd.nFileSizeHigh << 32 ) | fd.nFileSizeLow );
 	    }
 	    while( FindNextFileA( h, &fd ) );
-
 	    FindClose( h );
 	}
 # else
 	{
-	    DIR *d = opendir( dir );
+	    DIR *d = opendir( sc_dir );
 	    struct dirent *e;
-	    time_t cut = time( 0 ) - (time_t)SC_PRUNE_DAYS * 24 * 3600;
-
 	    if( !d )
-			return pruned_count;
-
+		return 0;
 	    while( ( e = readdir( d ) ) )
 	    {
-		size_t n = strlen( e->d_name );
+		char path[ 1100 ];
 		struct stat st;
-
-		if( dl + 1 + (int)n >= (int)sizeof( victim ) )
+		SC_FILE_KIND kind = sc_file_kind( e->d_name );
+		if( kind == SC_OTHER )
 		    continue;
-
-		SAFE_SPRINTF( victim, "%s/%s", dir, e->d_name );
-
-		/* S_ISREG also disposes of . and .. */
-
-		if( !stat( victim, &st ) && S_ISREG( st.st_mode )
-		    && st.st_mtime < cut )
-		{
-		    unlink( victim );
-		    pruned_count++;
-		}
+		SAFE_SPRINTF( path, "%s/%s", sc_dir, e->d_name );
+		if( !lstat( path, &st ) && S_ISREG( st.st_mode ) )
+		    sc_collect_entry( &prune, kind, e->d_name, sc_stat_msig( &st ), st.st_size );
 	    }
-
 	    closedir( d );
 	}
 # endif
-	return pruned_count;
+
+	for( i = 0; i < prune.count; ++i )
+	{
+	    SC_PRUNE_ENTRY *entry = &prune.entries[i];
+	    if( entry->msig >= prune.cutoff )
+		prune.entries[live++] = *entry;
+	    else if( sc_remove_entry( &prune, entry ) && sc_file_kind( entry->name ) == SC_SLOT_FILE )
+		prune.total -= entry->size;
+	}
+	if( prune.total > sc_limit && live )
+	{
+	    qsort( prune.entries, live, sizeof( *prune.entries ), sc_entry_order );
+	    for( i = 0; i < live && prune.total > sc_limit; ++i )
+	    {
+		SC_PRUNE_ENTRY *entry = &prune.entries[i];
+		if( sc_remove_entry( &prune, entry ) )
+		    prune.total -= entry->size;
+	    }
+	}
+	free( prune.entries );
+	return prune.removed;
+}
+
+static int
+sc_write_cache( const SC_BUF *payload, unsigned sum )
+{
+	char tmp[ 1100 ];
+	int written = 0;
+
+	SAFE_SPRINTF( tmp, "%s.%u" SC_TEMP_SUFFIX, sc_path, (unsigned)sc_getpid() );
+	sc_f = fopen( tmp, "wb" );
+	if( sc_f )
+	{
+	    setvbuf( sc_f, 0, _IOFBF, 1 << 20 );
+	    fwrite( "JSC1", 1, 4, sc_f );
+	    fw_u32( SC_FORMAT );
+	    fw_u32( sum );
+	    fwrite( payload->p, 1, payload->len, sc_f );
+
+	    int failed = ferror( sc_f );
+	    written = !fclose( sc_f ) && !failed;
+	    if( written && !sc_replace( tmp, sc_path ) )
+		return 1;
+	    remove( tmp );
+	}
+	if( sc_explicit || sc_debug() )
+	    fprintf( stderr, "jam: statecache: cannot %s '%s'\n",
+		written ? "replace" : "write", written ? sc_path : tmp );
+	return 0;
 }
 
 void
 statecache_save( void )
 {
+	if( sc_state <= 0 )
+	    return;
 	if( !sc_explicit && sc_msig_diff_sec( sc_run_start, sc_now_msig() ) < 0.3f )
 		return; // too fast parse, no need to save cache
 
-	char tmp[ 1100 ];
 	size_t patch_vars, patch_rules, patch_acts, patch_tgts;
 	unsigned nvars, nrules, ntgts;
 	LIST *gv;
-	int ok;
-
-	/* reads after this point (make0/make1 expansions) no longer
-	 * influence the recorded parse */
-	sc_sealed = 1;
-
-	if( !sc_init( 0 ) || sc_loaded )
-	    return;
+	unsigned sum = 0;
 
 	/* refusal scan: HDRRULE must resolve to builtins only */
-  long long reft = sc_now_msig();
+	long long reft = sc_now_msig();
 
 	sc_refuse = 0;
+	/* Track unset HDRRULE before sealing. */
 	if( ( gv = var_get( "HDRRULE" ) ) )
 	    sc_scan_hdrrule_value( gv );
+	sc_sealed = 1;
 	targets_iterate( sc_refusal_target, 0 );
 
 	/* racy-entry rule (as git's index): a jamfile whose timestamp is
@@ -1193,7 +1348,7 @@ statecache_save( void )
 	    for( i = sc_incs; i; i = i->next )
 		if( i->existed && i->sig_ok && i->sig.msig >= sc_run_start )
 		{
-		    if( sc_debug() )
+		    if( sc_explicit || sc_debug() )
 			fprintf( stderr, "jam: statecache: '%s' changed too "
 			    "recently; state not cached\n", i->name );
 		    return;
@@ -1281,45 +1436,21 @@ statecache_save( void )
 	ntgts = sc_seccount;
 	buf_patch_u32( &sc_body, patch_tgts, ntgts );
 
-	/* emit file: 12-byte header + checksummed payload */
-	{
-	    SC_BUF payload;
-	    unsigned sum;
-	    int ok;
-
-	    memset( &payload, 0, sizeof( payload ) );
+	SC_BUF payload = { 0 };
+	unsigned long long bytes = 12ULL + 4 + sc_strtab.len + sc_body.len;
+	if( bytes <= sc_limit )
 	    sc_write_manifest( &payload );
+	int fits = bytes + payload.len <= sc_limit;
+	if( fits )
+	{
 	    buf_u32( &payload, sc_strcount );
 	    buf_bytes( &payload, sc_strtab.p, sc_strtab.len );
 	    buf_bytes( &payload, sc_body.p, sc_body.len );
 
 	    sum = sc_checksum( payload.p, payload.len );
-
-	    /* per-process temp + atomic replace: concurrent jam
-	     * processes must never write the same temp file, and
-	     * readers must always see the old or the new cache */
-
-	    SAFE_SPRINTF( tmp, "%s.%u.tmp", sc_path, (unsigned)sc_getpid() );
-
-	    sc_f = fopen( tmp, "wb" );
-	    if( sc_f )
-	    {
-		setvbuf( sc_f, 0, _IOFBF, 1 << 20 );
-		fwrite( "JSC1", 1, 4, sc_f );
-		fw_u32( SC_FORMAT );
-		fw_u32( sum );
-		fwrite( payload.p, 1, payload.len, sc_f );
-
-		ok = !ferror( sc_f );
-		if( fclose( sc_f ) || !ok || sc_replace( tmp, sc_path ) )
-		    remove( tmp );
-		else if( DEBUG_MAKE )
-		    printf( " . parsed for %.2f sec (and saved to %s for %.2f sec)\n",
-		      sc_msig_diff_sec( sc_run_start, reft ), sc_path, sc_msig_diff_sec( reft, sc_now_msig() ) );
-	    }
-
-	    free( payload.p );
 	}
+	else if( sc_debug() )
+	    fprintf( stderr, "jam: statecache: state exceeds cache budget\n" );
 
 	free( sc_strtab.p );
 	free( sc_body.p );
@@ -1327,12 +1458,29 @@ statecache_save( void )
 	free( sc_actid );
 	hashdone( sc_strhash );
 	sc_strhash = 0;
-	if( sc_msig_diff_sec( sc_run_start, reft ) > 0.6 )
+
+	FILE *lock = sc_dir[0] ? sc_lock_dir( fits ? 50 : 0 ) : 0;
+	int ready = 0;
+	if( sc_dir[0] && !lock )
 	{
-		reft = sc_now_msig();
-		int pruned = sc_prune();
-		if( DEBUG_MAKE && ( pruned > 0 || sc_msig_diff_sec( reft, sc_now_msig() ) > 0.1 ) )
-			printf( " . pruned %d obsolete cache files for %.2f sec\n", pruned, sc_msig_diff_sec( reft, sc_now_msig() ) );
+	    if( sc_debug() )
+		fprintf( stderr, "jam: statecache: cannot lock '%s'\n", sc_dir );
+	}
+	else if( fits )
+	    ready = sc_write_cache( &payload, sum );
+	free( payload.p );
+	long long saved = sc_now_msig();
+	int pruned = lock ? sc_prune( ready ? strrchr( sc_path, '/' ) + 1 : 0 ) : 0;
+	if( lock )
+	    fclose( lock );
+	if( DEBUG_MAKE )
+	{
+	    double elapsed = sc_msig_diff_sec( saved, sc_now_msig() );
+	    if( ready )
+		printf( " . parsed for %.2f sec (and saved to %s for %.2f sec)\n",
+		    sc_msig_diff_sec( sc_run_start, reft ), sc_path, sc_msig_diff_sec( reft, saved ) );
+	    if( pruned || elapsed > 0.1 )
+		printf( " . pruned %d obsolete slot or temporary files in %.2f sec\n", pruned, elapsed );
 	}
 }
 
@@ -1642,7 +1790,7 @@ rd_idxarray( SC_RD *r, unsigned *count, unsigned maxidx )
 }
 
 int
-statecache_try_load( const char *jamfile_name )
+statecache_try_load( const char *single_jamfile )
 {
 	FILE *f;
 	long fsize;
@@ -1664,7 +1812,7 @@ statecache_try_load( const char *jamfile_name )
 
 	memset( &pv, 0, sizeof( pv ) );
 
-	if( !sc_init( jamfile_name ) )
+	if( !sc_init( single_jamfile ) )
 	    return 0;
 
 	f = fopen( sc_path, "rb" );
