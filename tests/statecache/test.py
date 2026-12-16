@@ -90,6 +90,7 @@ with tempfile.TemporaryDirectory() as tmp:
                for i in range(128) for suffix in ("", ".4294967295.tmp")]
     keep = [seed(cache, name, 30) for name in
             ("notes.txt", "custom.jamstate", "zzzzzzzz.jamstate",
+             "abcdef12.jamstate.00042.tmp", "abcdef12.jamstate.4294967296.tmp", "abcdef12.jamstate.0.tmp",
              "ABCDEF12.jamstate", "abcdef1.jamstate", "abcdef123.jamstate",
              "abcdef16.jamstate.x.tmp", "abcdef17.jamstate.bak", "abcdef14.jamstate.12345678901.tmp")]
     keep.append(seed(cache, "abcdef18.jamstate.43.tmp", 0, 2000000))
@@ -244,6 +245,15 @@ with tempfile.TemporaryDirectory() as tmp:
     assert not (root / ".jamstate.lock").exists() and not (nested / ".jamstate.lock").exists()
     if os.name == "nt":
         folder = Path("\\\\?\\" + str(root))
+        extended = folder / ("x" * 180) / ("y" * 100)
+        extended.mkdir(parents=True)
+        for index, suffix in enumerate(("", "\\")):
+            newer = seed(extended, "abcdef98.jamstate", -1, 1048576)
+            opts = dict(JamStateCacheDir=str(extended) + suffix, JamStateCacheMaxMiB="1")
+            expect("saved to", f"-sExtended={index}", **opts)
+            assert (extended / ".jamstate.lock").is_file()
+            assert not newer.exists() and slot_bytes(extended) <= 1048576
+            expect("loaded parsed cache", f"-sExtended={index}", **opts)
         while len(str(folder)) < 1005:
             folder /= "z" * 99
             folder.mkdir()
