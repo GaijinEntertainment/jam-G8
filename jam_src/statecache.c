@@ -424,6 +424,17 @@ sc_mkdir( const char *path )
 # endif
 }
 
+static const char *
+sc_dir_separator( const char *dir )
+{
+	char last = dir[ strlen( dir ) - 1 ];
+# ifdef OS_NT
+	return last == '\\' || last == '/' ? "" : "\\";
+# else
+	return last == '/' ? "" : "/";
+# endif
+}
+
 static int
 sc_cache_dir( void )
 {
@@ -464,7 +475,7 @@ sc_cache_dir( void )
 	}
 	else
 # endif
-	SAFE_SPRINTF( sc_dir, "%s/jam", base );
+	SAFE_SPRINTF( sc_dir, "%s%sjam", base, sc_dir_separator( base ) );
 
 	return sc_mkdir( sc_dir );
 }
@@ -492,7 +503,9 @@ sc_file_kind( const char *name )
 	if( *suffix++ != '.' )
 	    return SC_OTHER;
 	digits = strspn( suffix, "0123456789" );
-	return digits && digits <= SC_PID_DIGITS && !strcmp( suffix + digits, SC_TEMP_SUFFIX ) ? SC_TEMP_FILE : SC_OTHER;
+	if( !digits || digits > SC_PID_DIGITS || *suffix == '0' || strcmp( suffix + digits, SC_TEMP_SUFFIX ) )
+	    return SC_OTHER;
+	return strtoull( suffix, 0, 10 ) <= UINT_MAX ? SC_TEMP_FILE : SC_OTHER;
 }
 
 static int
@@ -530,7 +543,8 @@ sc_init_automatic_slot( const char *cwd )
 	for( p = cwd; *p; p++ ) h = ( h * 33u ) ^ (unsigned char)*p;
 	for( p = sc_argv; *p; p++ )   h = ( h * 33u ) ^ (unsigned char)*p;
 
-	SAFE_SPRINTF( sc_path, "%s/%0*x" SC_SLOT_SUFFIX, sc_dir, SC_HASH_DIGITS, h );
+	strcat( sc_dir, sc_dir_separator( sc_dir ) );
+	SAFE_SPRINTF( sc_path, "%s%0*x" SC_SLOT_SUFFIX, sc_dir, SC_HASH_DIGITS, h );
 	return 1;
 }
 
@@ -980,7 +994,7 @@ sc_lock_dir( int retries )
 	char path[ 1100 ];
 	FILE *file;
 	int attempt = 0;
-	SAFE_SPRINTF( path, "%s/.jamstate.lock", sc_dir );
+	SAFE_SPRINTF( path, "%s.jamstate.lock", sc_dir );
 	file = fopen( path, "a+b" );
 	if( !file )
 	    return 0;
@@ -1164,7 +1178,7 @@ sc_remove_entry( SC_PRUNE *prune, const SC_PRUNE_ENTRY *entry )
 {
 	char path[ 1100 ];
 	SC_SIG sig;
-	SAFE_SPRINTF( path, "%s/%s", sc_dir, entry->name );
+	SAFE_SPRINTF( path, "%s%s", sc_dir, entry->name );
 	if( !sc_filesig( path, &sig ) )
 	{
 # ifdef OS_NT
@@ -1227,7 +1241,7 @@ sc_prune( const char *saved_name )
 	    WIN32_FIND_DATAA fd;
 	    char pat[ 1100 ];
 	    HANDLE h;
-	    SAFE_SPRINTF( pat, "%s\\*", sc_dir );
+	    SAFE_SPRINTF( pat, "%s*", sc_dir );
 	    h = FindFirstFileA( pat, &fd );
 	    if( h == INVALID_HANDLE_VALUE )
 		return 0;
@@ -1257,7 +1271,7 @@ sc_prune( const char *saved_name )
 		SC_FILE_KIND kind = sc_file_kind( e->d_name );
 		if( kind == SC_OTHER )
 		    continue;
-		SAFE_SPRINTF( path, "%s/%s", sc_dir, e->d_name );
+		SAFE_SPRINTF( path, "%s%s", sc_dir, e->d_name );
 		if( !lstat( path, &st ) && S_ISREG( st.st_mode ) )
 		    sc_collect_entry( &prune, kind, e->d_name, sc_stat_msig( &st ), st.st_size );
 	    }
@@ -1470,7 +1484,7 @@ statecache_save( void )
 	    ready = sc_write_cache( &payload, sum );
 	free( payload.p );
 	long long saved = sc_now_msig();
-	int pruned = lock ? sc_prune( ready ? strrchr( sc_path, '/' ) + 1 : 0 ) : 0;
+	int pruned = lock ? sc_prune( ready ? sc_path + strlen( sc_dir ) : 0 ) : 0;
 	if( lock )
 	    fclose( lock );
 	if( DEBUG_MAKE )
